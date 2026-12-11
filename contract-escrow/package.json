@@ -1,0 +1,29 @@
+{
+  "name": "smart-escrow-contracts",
+  "version": "1.0.0",
+  "description": "SmartEscrow & EscrowNFT dengan Chainlink Data Feeds dan Chainlink Functions",
+  "scripts": {
+    "compile": "hardhat compile",
+    "test": "hardhat test",
+    "node": "hardhat node",
+    "deploy:local": "hardhat run scripts/deploy.js --network localhost",
+    "deploy:sepolia": "hardhat run scripts/deploy.js --network baseSepolia",
+    "sim:functions": "node chainlink-functions/simulate-request.js"
+  },
+  "dependencies": {
+    "@chainlink/contracts": "^1.2.0",
+    "@openzeppelin/contracts": "^5.1.0"
+  },
+  "devDependencies": {
+    "@chainlink/functions-toolkit": "^0.3.2",
+    "@nomicfoundation/hardhat-toolbox": "^5.0.0",
+    "dotenv": "^16.4.5",
+    "hardhat": "^2.22.15"
+  },
+  "main": "index.js",
+  "directories": {
+    "test": "test"
+  },
+  "keywords": [],
+  "type": "commonjs"
+}

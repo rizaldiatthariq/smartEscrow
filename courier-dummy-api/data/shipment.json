@@ -1,0 +1,23 @@
+[
+  {
+    "awb": "JNE-909385",
+    "escrowId": 1,
+    "courier": "JNE",
+    "buyerAddress": "0xBuyer123",
+    "sellerAddress": "0xSeller456",
+    "usdAmountCents": 10000,
+    "status": "DELIVERED",
+    "history": [
+      {
+        "status": "AWAITING_PICKUP",
+        "note": "Kode booking terbit otomatis, menunggu Seller menyerahkan paket",
+        "timestamp": "2026-12-11T15:19:23.812Z"
+      },
+      {
+        "status": "DELIVERED",
+        "note": "Paket telah tiba di tujuan (Masa sanggah 48 jam dimulai)",
+        "timestamp": "2026-12-11T15:22:40.939Z"
+      }
+    ]
+  }
+]

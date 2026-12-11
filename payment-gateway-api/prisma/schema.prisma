@@ -1,0 +1,35 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Merchant {
+  id            String   @id @default(uuid())
+  name          String
+  walletAddress String   @unique
+  apiKey        String   @unique
+  tier          Int      @default(0) // 0: Bronze, 1: Silver, 2: Gold
+  createdAt     DateTime @default(now())
+  orders        Order[]
+}
+
+model Order {
+  id             String   @id @default(uuid())
+  escrowId       Int?     @unique
+  merchantId     String
+  merchant       Merchant @relation(fields: [merchantId], references: [id])
+  buyerAddress   String?
+  itemName       String
+  usdAmountCents Int
+  courier        String
+  awb            String?
+  status         String   @default("PENDING_PAYMENT") // PENDING_PAYMENT, LOCKED, SHIPPED, DELIVERED, COMPLETED, DISPUTED
+  deliveredAt    DateTime?
+  txHash         String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+}
