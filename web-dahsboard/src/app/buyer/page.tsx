@@ -1,130 +1,588 @@
 "use client";
 
-import { useState, useEffect } from "react";
-import { useWriteContract, usePublicClient } from "wagmi";
-import { SMART_ESCROW_ADDRESS, SMART_ESCROW_ABI, ESCROW_NFT_ADDRESS, ESCROW_NFT_ABI } from "@/config/contracts";
+import { useState, useEffect, useCallback } from "react";
+import {
+  useAccount,
+  useConnect,
+  usePublicClient,
+  useWriteContract,
+  useWaitForTransactionReceipt,
+} from "wagmi";
+import { injected } from "wagmi/connectors";
+import {
+  SMART_ESCROW_ADDRESS,
+  SMART_ESCROW_ABI,
+  ESCROW_NFT_ADDRESS,
+  ESCROW_NFT_ABI,
+} from "@/config/contracts";
 import { fetchOrders } from "@/services/gatewayApi";
 
-export default function BuyerPage() {
-  const [orders, setOrders] = useState<any[]>([]);
-  const [nftImage, setNftImage] = useState<string | null>(null);
-  const [selectedTokenId, setSelectedTokenId] = useState<number | null>(null);
-
-  const publicClient = usePublicClient();
-  const { writeContract } = useWriteContract();
-
-  const loadOrders = async () => {
-    const res = await fetchOrders();
-    if (res.success) setOrders(res.data);
+interface EnrichedBuyerOrder {
+  id: string;
+  escrowId: number | null;
+  itemName: string;
+  usdAmountCents: number;
+  courier: string;
+  awb?: string;
+  status: string;
+  merchant?: {
+    name?: string;
+    walletAddress?: string;
   };
+  hasWarrantyNft: boolean;
+  warrantyExpiry: number | null; // Unix timestamp dalam detik
+  onChainState: number | null;
+}
 
+export default function BuyerPage() {
+  const { address, isConnected } = useAccount();
+  const { connect } = useConnect();
+  const publicClient = usePublicClient();
+
+  const [myOrders, setMyOrders] = useState<EnrichedBuyerOrder[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [nowSec, setNowSec] = useState<number>(() => Math.floor(Date.now() / 1000));
+
+  // State Modal Preview NFT Warranty
+  const [nftImage, setNftImage] = useState<string | null>(null);
+  const [nftMeta, setNftMeta] = useState<any>(null);
+  const [activeNftId, setActiveNftId] = useState<number | null>(null);
+
+  // State Form Klaim Garansi (Dispute)
+  const [openClaimBox, setOpenClaimBox] = useState<Record<string, boolean>>({});
+  const [disputeReason, setDisputeReason] = useState<Record<string, string>>({});
+
+  // Input Cepat Order ID untuk Pembayaran
+  const [quickOrderId, setQuickOrderId] = useState("");
+
+  const { data: hash, writeContract, isPending, error: txError } = useWriteContract();
+  const { isLoading: isConfirming, isSuccess } = useWaitForTransactionReceipt({ hash });
+
+  // Perbarui timer setiap 15 detik untuk akurasi status garansi
   useEffect(() => {
-    loadOrders();
+    const interval = setInterval(() => {
+      setNowSec(Math.floor(Date.now() / 1000));
+    }, 15000);
+    return () => clearInterval(interval);
   }, []);
 
-  const handleConfirmDelivery = (escrowId: number) => {
+  const loadMyOrders = useCallback(async () => {
+    // Wajib terhubung ke dompet terlebih dahulu
+    if (!isConnected || !address) {
+      setMyOrders([]);
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const res = await fetchOrders();
+      if (!res.success || !Array.isArray(res.data)) {
+        setMyOrders([]);
+        return;
+      }
+
+      const normalizedUser = address.toLowerCase();
+      const verifiedOrders: EnrichedBuyerOrder[] = [];
+
+      for (const order of res.data) {
+        const hasEscrow = order.escrowId !== null && order.escrowId !== undefined;
+        let isOwner = false;
+        let hasWarrantyNft = false;
+        let warrantyExpiry: number | null = null;
+        let onChainState: number | null = null;
+
+        // 1. Cek kecocokan dari field database jika tersedia
+        const dbBuyer = (
+          order.buyerWallet ||
+          order.buyerAddress ||
+          order.buyer ||
+          ""
+        ).toLowerCase();
+
+        if (dbBuyer && dbBuyer === normalizedUser) {
+          isOwner = true;
+        }
+
+        // 2. Cek kepemilikan NFT Warranty & data struct escrows(escrowId) langsung dari Sepolia
+        if (publicClient && hasEscrow) {
+          const escrowBigInt = BigInt(order.escrowId);
+
+          try {
+            const nftOwner = await publicClient.readContract({
+              address: ESCROW_NFT_ADDRESS,
+              abi: ESCROW_NFT_ABI,
+              functionName: "ownerOf",
+              args: [escrowBigInt],
+            });
+
+            if (typeof nftOwner === "string" && nftOwner.toLowerCase() === normalizedUser) {
+              isOwner = true;
+              hasWarrantyNft = true;
+            }
+          } catch {
+            // Token belum di-mint atau sudah di-burn setelah finalisasi
+          }
+
+          try {
+            const escrowInfo: any = await publicClient.readContract({
+              address: SMART_ESCROW_ADDRESS,
+              abi: SMART_ESCROW_ABI,
+              functionName: "escrows",
+              args: [escrowBigInt],
+            });
+
+            const onChainBuyer = (
+              escrowInfo?.buyer ||
+              (Array.isArray(escrowInfo) ? escrowInfo[0] : "") ||
+              ""
+            ).toLowerCase();
+
+            if (onChainBuyer && onChainBuyer === normalizedUser) {
+              isOwner = true;
+            }
+
+            // Ambil warrantyExpiry & state dari struct Escrow bila tersedia
+            const rawExpiry =
+              escrowInfo?.warrantyExpiry ??
+              (Array.isArray(escrowInfo) ? escrowInfo[7] : undefined);
+            if (rawExpiry !== undefined && rawExpiry !== null) {
+              warrantyExpiry = Number(rawExpiry);
+            }
+
+            const rawState =
+              escrowInfo?.state ??
+              (Array.isArray(escrowInfo) ? escrowInfo[8] : undefined);
+            if (rawState !== undefined && rawState !== null) {
+              onChainState = Number(rawState);
+            }
+          } catch {
+            // Lanjutkan dengan data API jika pembacaan struct dilewati
+          }
+        }
+
+        if (isOwner) {
+          verifiedOrders.push({
+            ...order,
+            hasWarrantyNft,
+            warrantyExpiry,
+            onChainState,
+          });
+        }
+      }
+
+      setMyOrders(verifiedOrders);
+    } finally {
+      setLoading(false);
+    }
+  }, [isConnected, address, publicClient]);
+
+  useEffect(() => {
+    loadMyOrders();
+  }, [loadMyOrders, isSuccess]);
+
+  const handleFinalizeOrder = (escrowId: number) => {
     writeContract({
       address: SMART_ESCROW_ADDRESS,
       abi: SMART_ESCROW_ABI,
-      functionName: "confirmDelivery",
+      functionName: "finalizeOrder",
       args: [BigInt(escrowId)],
     });
   };
 
-  const handleRaiseDispute = (escrowId: number) => {
+  const handleClaimWarranty = (escrowId: number, orderId: string) => {
+    const reason = disputeReason[orderId]?.trim();
+    if (!reason) {
+      alert("Tuliskan alasan klaim garansi / kerusakan barang terlebih dahulu.");
+      return;
+    }
+
     writeContract({
       address: SMART_ESCROW_ADDRESS,
       abi: SMART_ESCROW_ABI,
       functionName: "raiseDispute",
-      args: [BigInt(escrowId)],
+      args: [BigInt(escrowId), reason],
     });
   };
 
-  const handlePreviewNft = async (escrowId: number) => {
+  const handlePreviewNft = async (tokenId: number) => {
     if (!publicClient) return;
     try {
+      setActiveNftId(tokenId);
+      setNftImage(null);
+      setNftMeta(null);
+
       const uri = await publicClient.readContract({
         address: ESCROW_NFT_ADDRESS,
         abi: ESCROW_NFT_ABI,
         functionName: "tokenURI",
-        args: [BigInt(escrowId)],
+        args: [BigInt(tokenId)],
       });
+
       const base64Json = uri.replace("data:application/json;base64,", "");
       const decoded = JSON.parse(atob(base64Json));
+      setNftMeta(decoded);
       setNftImage(decoded.image);
-      setSelectedTokenId(escrowId);
     } catch (err) {
-      alert("Gagal membaca tokenURI NFT (pastikan escrowId sudah di-mint)");
+      console.error("Gagal memuat sertifikat NFT Warranty:", err);
+      alert("Sertifikat NFT Warranty belum tercetak atau sudah tidak aktif di kontrak.");
+      setActiveNftId(null);
     }
   };
 
+  const formatRemainingWarranty = (expirySec: number | null) => {
+    if (!expirySec || expirySec === 0) return "Menunggu Aktivasi";
+    const diff = expirySec - nowSec;
+    if (diff <= 0) return "Masa Garansi Berakhir";
+    const hours = Math.floor(diff / 3600);
+    const mins = Math.floor((diff % 3600) / 60);
+    if (hours >= 24) {
+      const days = Math.floor(hours / 24);
+      const remHours = hours % 24;
+      return `Aktif (${days} hari ${remHours} jam tersisa)`;
+    }
+    return `Aktif (${hours} jam ${mins} menit tersisa)`;
+  };
+
+  const nftOwnedCount = myOrders.filter((o) => o.hasWarrantyNft).length;
+
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 p-8">
-      <div className="max-w-5xl mx-auto grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <div className="lg:col-span-2 space-y-4">
-          <div className="flex justify-between items-center">
-            <h1 className="text-2xl font-bold text-purple-400">Buyer Orders &amp; Receipt</h1>
-            <button onClick={loadOrders} className="px-3 py-1.5 rounded bg-slate-800 text-xs">
-              Refresh
-            </button>
-          </div>
-
-          {orders.map((o) => (
-            <div key={o.id} className="p-5 bg-slate-900 border border-slate-800 rounded-xl space-y-3">
-              <div className="flex justify-between items-start">
-                <div>
-                  <h2 className="font-semibold text-lg">{o.itemName}</h2>
-                  <p className="text-xs text-slate-400">
-                    Escrow #{o.escrowId ?? "-"} &bull; Kurir: {o.courier} &bull; Resi:{" "}
-                    <span className="text-amber-400 font-mono">{o.awb || "Belum terbit"}</span>
-                  </p>
-                </div>
-                <span className="px-2.5 py-1 rounded-full text-xs bg-slate-800 text-purple-300 font-medium">
-                  {o.status}
-                </span>
-              </div>
-
-              {o.escrowId && (
-                <div className="flex flex-wrap gap-2 pt-2 border-t border-slate-800">
-                  <button
-                    onClick={() => handlePreviewNft(o.escrowId)}
-                    className="px-3 py-1.5 rounded bg-purple-600 hover:bg-purple-500 text-xs font-semibold"
-                  >
-                    Lihat On-Chain NFT Resi
-                  </button>
-                  <button
-                    onClick={() => handleConfirmDelivery(o.escrowId)}
-                    className="px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold"
-                  >
-                    Konfirmasi Barang Diterima
-                  </button>
-                  <button
-                    onClick={() => handleRaiseDispute(o.escrowId)}
-                    className="px-3 py-1.5 rounded bg-rose-600 hover:bg-rose-500 text-xs font-semibold"
-                  >
-                    Ajukan Sanggahan (Dispute)
-                  </button>
-                </div>
-              )}
-            </div>
-          ))}
+    <div className="max-w-6xl mx-auto px-4 sm:px-6 py-10 space-y-8">
+      {/* Header */}
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-[#D6CEC2] pb-6">
+        <div>
+          <span className="text-xs font-mono uppercase tracking-wider text-[#3D5A45] font-semibold">
+            Workspace Pembeli Terproteksi
+          </span>
+          <h1 className="font-serif text-3xl font-bold text-[#1C1917] mt-1">
+            Pesanan, NFT Warranty &amp; Klaim Garansi
+          </h1>
+          <p className="text-sm text-[#57534E] mt-1">
+            Kepemilikan NFT Warranty dideteksi langsung dari dompet Anda untuk pelacakan paket dan pengajuan klaim.
+          </p>
         </div>
 
-        {/* Panel Preview SVG NFT On-Chain */}
-        <div className="p-5 bg-slate-900 border border-slate-800 rounded-xl h-fit">
-          <h2 className="font-semibold text-sm text-slate-300 mb-3">
-            Live On-Chain NFT Receipt {selectedTokenId ? `(#${selectedTokenId})` : ""}
-          </h2>
-          {nftImage ? (
-            <img src={nftImage} alt="Escrow Receipt NFT" className="w-full rounded-lg border border-slate-700" />
-          ) : (
-            <div className="h-64 rounded-lg border border-dashed border-slate-700 flex items-center justify-center text-xs text-slate-500 text-center p-4">
-              Klik &ldquo;Lihat On-Chain NFT Resi&rdquo; pada salah satu order untuk merender SVG langsung dari Smart
-              Contract.
-            </div>
+        <div className="flex items-center gap-3 self-start sm:self-auto">
+          {isConnected && address && (
+            <span className="px-3.5 py-2 rounded-xl bg-[#E6EFE8] border border-[#3D5A45] text-xs font-mono text-[#243B2B]">
+              NFT Warranty Dimiliki: <strong>{nftOwnedCount}</strong>
+            </span>
           )}
+          <button
+            onClick={loadMyOrders}
+            disabled={!isConnected || loading}
+            className="retro-btn-secondary px-4 py-2 rounded-xl text-xs font-mono font-semibold disabled:opacity-50 cursor-pointer"
+          >
+            Refresh
+          </button>
         </div>
       </div>
+
+      {/* Kotak Bayar Tagihan via Order ID (Muncul jika wallet sudah terhubung) */}
+      {isConnected && (
+        <div className="retro-card-soft p-4 sm:p-5 bg-[#EFE9DD]/70 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+          <div className="text-xs">
+            <span className="font-mono font-bold text-[#1C1917] block">
+              PUNYA KODE TAGIHAN / ORDER ID DARI PENJUAL?
+            </span>
+            <span className="text-[#57534E]">
+              Masukkan Order ID untuk membuka pop-up kasir pembayaran escrow.
+            </span>
+          </div>
+          <div className="flex gap-2">
+            <input
+              className="px-3.5 py-2 rounded-xl bg-[#FFFDF9] border border-[#D6CEC2] focus:border-[#292524] focus:outline-none text-xs font-mono w-full sm:w-64"
+              placeholder="Tempel Order ID di sini..."
+              value={quickOrderId}
+              onChange={(e) => setQuickOrderId(e.target.value)}
+            />
+            <a
+              href={quickOrderId.trim() ? `/checkout?orderId=${quickOrderId.trim()}` : "#"}
+              onClick={(e) => {
+                if (!quickOrderId.trim()) e.preventDefault();
+              }}
+              className="retro-btn-primary px-4 py-2 rounded-xl text-xs font-semibold whitespace-nowrap flex items-center"
+            >
+              Buka Kasir &rarr;
+            </a>
+          </div>
+        </div>
+      )}
+
+      {/* Notifikasi Transaksi On-Chain */}
+      {txError && (
+        <div className="p-4 rounded-xl bg-[#FBEAE5] border border-[#C2593F] text-xs font-mono text-[#8E321B] break-words">
+          <strong>Transaksi Gagal:</strong> {txError.message.split("\n")[0]}
+        </div>
+      )}
+
+      {isSuccess && (
+        <div className="p-4 rounded-xl bg-[#E6EFE8] border border-[#3D5A45] text-xs font-mono text-[#243B2B]">
+          <strong>Transaksi On-Chain Berhasil!</strong> Status garansi dan dana escrow telah diperbarui di blockchain Sepolia.
+        </div>
+      )}
+
+      {/* Modal Sertifikat NFT Warranty */}
+      {activeNftId !== null && (
+        <div className="fixed inset-0 z-50 bg-[#1C1917]/45 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="retro-card p-6 bg-[#FFFDF9] max-w-md w-full space-y-4">
+            <div className="flex items-center justify-between border-b border-[#D6CEC2] pb-3">
+              <div>
+                <span className="text-[10px] font-mono uppercase tracking-wider text-[#3D5A45] font-semibold">
+                  On-Chain Proof of Purchase
+                </span>
+                <h3 className="font-serif text-lg font-bold text-[#1C1917]">
+                  {nftMeta?.name || `NFT Warranty #${activeNftId}`}
+                </h3>
+              </div>
+              <button
+                onClick={() => {
+                  setActiveNftId(null);
+                  setNftImage(null);
+                  setNftMeta(null);
+                }}
+                className="text-xs font-mono px-2.5 py-1 rounded-lg bg-[#EFE9DD] border border-[#D6CEC2] hover:border-[#292524] cursor-pointer"
+              >
+                Tutup &#10005;
+              </button>
+            </div>
+
+            {nftImage ? (
+              <div className="space-y-3">
+                <div className="rounded-xl overflow-hidden border border-[#292524] bg-[#F6F2EA] p-2">
+                  <img
+                    src={nftImage}
+                    alt={`NFT Warranty #${activeNftId}`}
+                    className="w-full h-auto rounded-lg"
+                  />
+                </div>
+                {nftMeta?.description && (
+                  <p className="text-xs text-[#57534E] leading-relaxed">
+                    {nftMeta.description}
+                  </p>
+                )}
+              </div>
+            ) : (
+              <p className="text-xs font-mono text-center py-10 text-[#78716C]">
+                Membaca sertifikat NFT Warranty dari blockchain Sepolia...
+              </p>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Gate: Wajib Connect Wallet */}
+      {!isConnected ? (
+        <div className="retro-card p-10 text-center max-w-lg mx-auto space-y-4">
+          <div className="w-12 h-12 mx-auto rounded-xl bg-[#EFE9DD] border border-[#292524] flex items-center justify-center font-serif font-bold text-xl text-[#1C1917]">
+            &#128274;
+          </div>
+          <h2 className="font-serif text-2xl font-bold text-[#1C1917]">
+            Dompet Pembeli Belum Terhubung
+          </h2>
+          <p className="text-sm text-[#57534E] leading-relaxed">
+            Hubungkan dompet Web3 Anda untuk memindai kepemilikan <strong>NFT Warranty</strong>, melacak pengiriman, atau mengajukan klaim garansi atas pembelian Anda.
+          </p>
+          <button
+            onClick={() => connect({ connector: injected() })}
+            className="retro-btn-primary px-6 py-2.5 rounded-xl text-sm font-semibold cursor-pointer"
+          >
+            Connect Wallet Pembeli
+          </button>
+        </div>
+      ) : loading ? (
+        <p className="text-sm font-mono text-[#78716C] text-center py-12">
+          Memindai kepemilikan NFT Warranty &amp; pesanan Anda di Sepolia...
+        </p>
+      ) : myOrders.length === 0 ? (
+        <div className="retro-card p-8 text-center space-y-3">
+          <p className="text-sm font-medium text-[#1C1917]">
+            Tidak ditemukan NFT Warranty atau pesanan untuk wallet{" "}
+            <span className="font-mono">
+              {address?.slice(0, 6)}...{address?.slice(-4)}
+            </span>
+          </p>
+          <p className="text-xs text-[#57534E]">
+            Pastikan Anda memakai akun MetaMask yang sama saat membayar tagihan checkout.
+          </p>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+          {myOrders.map((o) => {
+            const hasEscrow = o.escrowId !== null && o.escrowId !== undefined;
+            const isCompleted = o.status === "COMPLETED";
+            const isDisputed = o.status === "DISPUTED";
+            const isWarrantyExpired =
+              o.warrantyExpiry !== null &&
+              o.warrantyExpiry > 0 &&
+              nowSec > o.warrantyExpiry;
+
+            // Pembeli dapat mengklaim garansi selama belum selesai/dispute dan masa garansi masih berlaku
+            const canClaimWarranty =
+              hasEscrow && !isCompleted && !isDisputed && !isWarrantyExpired;
+
+            return (
+              <div key={o.id} className="retro-card p-6 flex flex-col justify-between space-y-5">
+                <div className="space-y-3">
+                  {/* Badge NFT Warranty & Status */}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    {o.hasWarrantyNft ? (
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono bg-[#E6EFE8] border border-[#3D5A45] text-[#243B2B] font-semibold">
+                        <span className="w-1.5 h-1.5 rounded-full bg-[#3D5A45]" />
+                        NFT Warranty #{o.escrowId}
+                      </span>
+                    ) : (
+                      <span className="text-xs font-mono text-[#78716C]">
+                        Order #{o.id.slice(0, 8)}
+                      </span>
+                    )}
+
+                    <span className="px-2.5 py-0.5 rounded-full text-[11px] font-mono bg-[#EFE9DD] border border-[#D6CEC2] font-semibold text-[#1C1917]">
+                      {o.status}
+                    </span>
+                  </div>
+
+                  <div>
+                    <h2 className="font-serif text-xl font-bold text-[#1C1917]">{o.itemName}</h2>
+                    <p className="text-xs text-[#57534E] mt-0.5">
+                      Penjual: <span className="font-medium">{o.merchant?.name || "-"}</span>
+                    </p>
+                  </div>
+
+                  {/* Detail Transaksi & Masa Garansi */}
+                  <div className="p-3.5 rounded-xl bg-[#F6F2EA] border border-[#D6CEC2] space-y-2 text-xs font-mono">
+                    <div className="flex justify-between">
+                      <span className="text-[#78716C]">Nilai Escrow</span>
+                      <span className="font-bold text-[#1C1917]">
+                        ${(o.usdAmountCents / 100).toFixed(2)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-[#78716C]">Kurir &amp; Resi AWB</span>
+                      <span className="text-[#B47B38] font-semibold">
+                        {o.courier} &bull; {o.awb || "Belum Terbit"}
+                      </span>
+                    </div>
+                    {hasEscrow && (
+                      <div className="flex justify-between border-t border-dashed border-[#D6CEC2] pt-1.5">
+                        <span className="text-[#78716C]">Perlindungan Garansi</span>
+                        <span
+                          className={
+                            isCompleted || isWarrantyExpired
+                              ? "text-[#78716C]"
+                              : "text-[#3D5A45] font-semibold"
+                          }
+                        >
+                          {isCompleted
+                            ? "Selesai (Dana Cair)"
+                            : isDisputed
+                            ? "Dalam Proses Klaim"
+                            : formatRemainingWarranty(o.warrantyExpiry)}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Tombol Aksi Buyer */}
+                {hasEscrow ? (
+                  <div className="space-y-3 pt-2 border-t border-[#E7E0D4]">
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        onClick={() => handlePreviewNft(Number(o.escrowId))}
+                        className="retro-btn-secondary flex-1 py-2 px-3 rounded-xl text-xs font-semibold cursor-pointer"
+                      >
+                        Lihat Sertifikat NFT
+                      </button>
+
+                      <button
+                        disabled={
+                          !isConnected ||
+                          isPending ||
+                          isConfirming ||
+                          isCompleted ||
+                          isDisputed
+                        }
+                        onClick={() => handleFinalizeOrder(Number(o.escrowId))}
+                        className="retro-btn-primary flex-1 py-2 px-3 rounded-xl text-xs font-semibold disabled:opacity-50 cursor-pointer"
+                      >
+                        {isPending || isConfirming
+                          ? "Memproses..."
+                          : isCompleted
+                          ? "Dana Sudah Cair"
+                          : "Konfirmasi Diterima"}
+                      </button>
+                    </div>
+
+                    {/* Tombol & Form Klaim Garansi */}
+                    {canClaimWarranty && (
+                      <div className="space-y-2">
+                        {!openClaimBox[o.id] ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setOpenClaimBox({ ...openClaimBox, [o.id]: true })
+                            }
+                            className="w-full py-2 px-3 rounded-xl border border-[#C2593F] text-[#C2593F] hover:bg-[#FBEAE5] text-xs font-mono font-semibold cursor-pointer transition-colors"
+                          >
+                            Ajukan Klaim Garansi / Komplain Barang
+                          </button>
+                        ) : (
+                          <div className="p-3 rounded-xl bg-[#FBEAE5]/60 border border-[#C2593F] space-y-2">
+                            <label className="block text-[11px] font-mono font-semibold text-[#8E321B]">
+                              Detail Kerusakan / Alasan Klaim Garansi:
+                            </label>
+                            <input
+                              className="w-full px-3 py-1.5 rounded-lg bg-[#FFFDF9] border border-[#D6CEC2] text-xs"
+                              placeholder="Contoh: Layar retak saat dibuka / barang tidak menyala..."
+                              value={disputeReason[o.id] || ""}
+                              onChange={(e) =>
+                                setDisputeReason({
+                                  ...disputeReason,
+                                  [o.id]: e.target.value,
+                                })
+                              }
+                            />
+                            <div className="flex gap-2">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setOpenClaimBox({ ...openClaimBox, [o.id]: false })
+                                }
+                                className="px-3 py-1.5 rounded-lg bg-[#EFE9DD] text-xs font-mono text-[#57534E] cursor-pointer"
+                              >
+                                Batal
+                              </button>
+                              <button
+                                type="button"
+                                disabled={!isConnected || isPending || isConfirming}
+                                onClick={() =>
+                                  handleClaimWarranty(Number(o.escrowId), o.id)
+                                }
+                                className="flex-1 py-1.5 px-3 rounded-lg bg-[#C2593F] text-[#FFFDF9] text-xs font-semibold cursor-pointer disabled:opacity-50"
+                              >
+                                {isPending || isConfirming
+                                  ? "Mengirim Klaim..."
+                                  : "Kirim Klaim On-Chain"}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <a
+                    href={`/checkout?orderId=${o.id}`}
+                    className="retro-btn-primary block text-center py-2.5 rounded-xl text-xs font-semibold"
+                  >
+                    Lanjutkan ke Pembayaran &rarr;
+                  </a>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }

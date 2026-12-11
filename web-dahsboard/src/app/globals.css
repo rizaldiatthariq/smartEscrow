@@ -1,3 +1,65 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+:root {
+  --bg-cream: #F6F2EA;
+  --surface-ivory: #FFFDF9;
+  --ink-charcoal: #1C1917;
+  --ink-muted: #57534E;
+  --border-sand: #D6CEC2;
+  --accent-terracotta: #C2593F;
+  --accent-olive: #3D5A45;
+}
+
+body {
+  background-color: var(--bg-cream);
+  color: var(--ink-charcoal);
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Komponen Utility Gaya Cream Retro Klasik */
+.retro-card {
+  background-color: var(--surface-ivory);
+  border: 1.5px solid #292524;
+  box-shadow: 4px 4px 0px #292524;
+  border-radius: 14px;
+}
+
+.retro-card-soft {
+  background-color: var(--surface-ivory);
+  border: 1px solid var(--border-sand);
+  border-radius: 12px;
+}
+
+.retro-btn-primary {
+  background-color: var(--accent-terracotta);
+  color: #FFFDF9;
+  border: 1.5px solid #292524;
+  box-shadow: 3px 3px 0px #292524;
+  transition: transform 0.1s ease, box-shadow 0.1s ease;
+}
+
+.retro-btn-primary:hover:not(:disabled) {
+  transform: translate(-1px, -1px);
+  box-shadow: 4px 4px 0px #292524;
+}
+
+.retro-btn-primary:active:not(:disabled) {
+  transform: translate(2px, 2px);
+  box-shadow: 1px 1px 0px #292524;
+}
+
+.retro-btn-secondary {
+  background-color: #EFE9DD;
+  color: var(--ink-charcoal);
+  border: 1.5px solid #292524;
+  box-shadow: 3px 3px 0px #292524;
+  transition: transform 0.1s ease, box-shadow 0.1s ease;
+}
+
+.retro-btn-secondary:hover:not(:disabled) {
+  transform: translate(-1px, -1px);
+  box-shadow: 4px 4px 0px #292524;
+}
