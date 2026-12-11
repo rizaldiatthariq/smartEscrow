@@ -17,6 +17,16 @@ import {
 } from "@/config/contracts";
 import { fetchOrders } from "@/services/gatewayApi";
 
+const ERC721_OWNER_ABI = [
+  {
+    name: "ownerOf",
+    type: "function",
+    stateMutability: "view",
+    inputs: [{ name: "tokenId", type: "uint256" }],
+    outputs: [{ name: "", type: "address" }],
+  },
+] as const;
+
 interface EnrichedBuyerOrder {
   id: string;
   escrowId: number | null;
@@ -103,14 +113,14 @@ export default function BuyerPage() {
           isOwner = true;
         }
 
-        // 2. Cek kepemilikan NFT Warranty & data struct escrows(escrowId) langsung dari Sepolia
+        // 2. Cek kepemilikan NFT Warranty & data struct orders(escrowId) langsung dari Sepolia
         if (publicClient && hasEscrow) {
           const escrowBigInt = BigInt(order.escrowId);
 
           try {
             const nftOwner = await publicClient.readContract({
               address: ESCROW_NFT_ADDRESS,
-              abi: ESCROW_NFT_ABI,
+              abi: ERC721_OWNER_ABI,
               functionName: "ownerOf",
               args: [escrowBigInt],
             });
@@ -127,7 +137,7 @@ export default function BuyerPage() {
             const escrowInfo: any = await publicClient.readContract({
               address: SMART_ESCROW_ADDRESS,
               abi: SMART_ESCROW_ABI,
-              functionName: "escrows",
+              functionName: "orders",
               args: [escrowBigInt],
             });
 
@@ -141,7 +151,7 @@ export default function BuyerPage() {
               isOwner = true;
             }
 
-            // Ambil warrantyExpiry & state dari struct Escrow bila tersedia
+            // Ambil warrantyExpiry & state dari struct Order bila tersedia
             const rawExpiry =
               escrowInfo?.warrantyExpiry ??
               (Array.isArray(escrowInfo) ? escrowInfo[7] : undefined);

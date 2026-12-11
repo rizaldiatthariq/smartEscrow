@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useMemo } from "react";
 import { useAccount, usePublicClient, useSignMessage } from "wagmi";
-import { ESCROW_NFT_ADDRESS, ESCROW_NFT_ABI } from "@/config/contracts";
+import { ESCROW_NFT_ADDRESS } from "@/config/contracts";
 import { registerMerchant, createCheckoutSession, fetchOrders } from "@/services/gatewayApi";
 import { evaluateSellerBadge } from "@/utils/sellerBadge";
 
@@ -11,6 +11,16 @@ const GATEWAY_URL =
 
 const SELLER_BADGE_NFT_ADDRESS = (process.env.NEXT_PUBLIC_SELLER_BADGE_NFT_ADDRESS ||
   ESCROW_NFT_ADDRESS) as `0x${string}`;
+
+const ERC721_BALANCE_ABI = [
+  {
+    name: "balanceOf",
+    type: "function",
+    stateMutability: "view",
+    inputs: [{ name: "owner", type: "address" }],
+    outputs: [{ name: "", type: "uint256" }],
+  },
+] as const;
 
 export default function SellerPage() {
   const { address, isConnected } = useAccount();
@@ -45,7 +55,7 @@ export default function SellerPage() {
       try {
         const bal = await publicClient.readContract({
           address: SELLER_BADGE_NFT_ADDRESS,
-          abi: ESCROW_NFT_ABI,
+          abi: ERC721_BALANCE_ABI,
           functionName: "balanceOf",
           args: [address],
         });
