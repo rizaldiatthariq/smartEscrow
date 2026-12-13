@@ -1,22 +1,38 @@
 [
   {
-    "awb": "JNE-909385",
+    "awb": "JNE-605536",
     "escrowId": 1,
     "courier": "JNE",
-    "buyerAddress": "0xBuyer123",
-    "sellerAddress": "0xSeller456",
-    "usdAmountCents": 10000,
-    "status": "DELIVERED",
+    "buyerAddress": "0xfA7630739bBF4834A20F7Bb65c59FF5c2A5989Ca",
+    "sellerAddress": "0xE267693DCF2bE9a7FF765a1F24D49B0b6e5F550E",
+    "usdAmountCents": 10,
+    "status": "SHIPPED",
     "history": [
       {
         "status": "AWAITING_PICKUP",
         "note": "Kode booking terbit otomatis, menunggu Seller menyerahkan paket",
-        "timestamp": "2026-12-11T15:19:23.812Z"
+        "timestamp": "2026-12-13T12:56:03.146Z"
       },
       {
-        "status": "DELIVERED",
-        "note": "Paket telah tiba di tujuan (Masa sanggah 48 jam dimulai)",
-        "timestamp": "2026-12-11T15:22:40.939Z"
+        "status": "SHIPPED",
+        "note": "Paket telah di-scan kurir dan sedang dalam perjalanan",
+        "timestamp": "2026-12-13T12:57:15.382Z"
+      }
+    ]
+  },
+  {
+    "awb": "JNE-723854",
+    "escrowId": 2,
+    "courier": "JNE",
+    "buyerAddress": "0xfA7630739bBF4834A20F7Bb65c59FF5c2A5989Ca",
+    "sellerAddress": "0xE267693DCF2bE9a7FF765a1F24D49B0b6e5F550E",
+    "usdAmountCents": 10,
+    "status": "AWAITING_PICKUP",
+    "history": [
+      {
+        "status": "AWAITING_PICKUP",
+        "note": "Kode booking terbit otomatis, menunggu Seller menyerahkan paket",
+        "timestamp": "2026-12-13T12:56:15.007Z"
       }
     ]
   }

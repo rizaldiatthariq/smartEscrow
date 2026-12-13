@@ -9,8 +9,11 @@ const prisma = new PrismaClient();
 // Merchant membuat invoice checkout (dilindungi API Key)
 router.post("/session", verifyApiKey, async (req, res) => {
   const { itemName, usdAmountCents, courier } = req.body;
+
   if (!itemName || !usdAmountCents || !courier) {
-    return res.status(400).json({ error: "itemName, usdAmountCents, dan courier wajib diisi" });
+    return res
+      .status(400)
+      .json({ error: "itemName, usdAmountCents, dan courier wajib diisi" });
   }
 
   try {
@@ -23,17 +26,27 @@ router.post("/session", verifyApiKey, async (req, res) => {
       },
     });
 
-    // Ambil estimasi kurs ETH/USD jika kontrak sudah terhubung
+    // Opsional: ambil estimasi kurs ETH/USD secara aman tanpa menggagalkan order
     let ethUsdPrice = null;
-    const contract = getContract();
-    if (contract) {
-      const raw = await contract.getEthUsdPrice();
-      ethUsdPrice = Number(raw) / 1e8;
+    try {
+      const contract = getContract();
+      if (contract && typeof contract.getEthUsdPrice === "function") {
+        const raw = await contract.getEthUsdPrice();
+        ethUsdPrice = Number(raw) / 1e8;
+      }
+    } catch (priceErr) {
+      console.warn(
+        "[Checkout Session] Skip estimasi ethUsdPrice:",
+        priceErr.message
+      );
     }
+
+    const frontendBaseUrl =
+      process.env.FRONTEND_URL || "http://localhost:3000";
 
     return res.status(201).json({
       success: true,
-      checkoutUrl: `http://localhost:5173/checkout/${order.id}`,
+      checkoutUrl: `${frontendBaseUrl}/checkout/${order.id}`,
       data: {
         order,
         sellerWallet: req.merchant.walletAddress,
@@ -41,6 +54,7 @@ router.post("/session", verifyApiKey, async (req, res) => {
       },
     });
   } catch (err) {
+    console.error("[Checkout Session Error]:", err);
     return res.status(500).json({ error: err.message });
   }
 });

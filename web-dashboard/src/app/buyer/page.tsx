@@ -17,6 +17,37 @@ import {
 } from "@/config/contracts";
 import { fetchOrders } from "@/services/gatewayApi";
 
+const ONCHAIN_ESCROW_READ_ABI = [
+  {
+    name: "nextEscrowId",
+    type: "function",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "uint256" }],
+  },
+  {
+    name: "orders",
+    type: "function",
+    stateMutability: "view",
+    inputs: [{ name: "", type: "uint256" }],
+    outputs: [
+      { name: "escrowId", type: "uint256" },
+      { name: "buyer", type: "address" },
+      { name: "seller", type: "address" },
+      { name: "usdAmountCents", type: "uint256" },
+      { name: "lockedWei", type: "uint256" },
+      { name: "feeWei", type: "uint256" },
+      { name: "warrantyDuration", type: "uint64" },
+      { name: "deliveredAt", type: "uint64" },
+      { name: "receiptTokenId", type: "uint256" },
+      { name: "courier", type: "string" },
+      { name: "awb", type: "string" },
+      { name: "feePayer", type: "uint8" },
+      { name: "status", type: "uint8" },
+    ],
+  },
+] as const;
+
 const ERC721_OWNER_ABI = [
   {
     name: "ownerOf",
@@ -27,9 +58,20 @@ const ERC721_OWNER_ABI = [
   },
 ] as const;
 
+const ONCHAIN_STATUS_LABELS: Record<number, string> = {
+  0: "LOCKED",
+  1: "AWAITING_PICKUP",
+  2: "SHIPPED",
+  3: "DELIVERED",
+  4: "DISPUTED",
+  5: "COMPLETED",
+  6: "REFUNDED",
+};
+
 interface EnrichedBuyerOrder {
   id: string;
   escrowId: number | null;
+  receiptTokenId: number | null;
   itemName: string;
   usdAmountCents: number;
   courier: string;
@@ -39,7 +81,8 @@ interface EnrichedBuyerOrder {
     name?: string;
     walletAddress?: string;
   };
-  hasWarrantyNft: boolean;
+  hasReceiptNft: boolean;
+  warrantyDuration: number;
   warrantyExpiry: number | null; // Unix timestamp dalam detik
   onChainState: number | null;
 }
@@ -53,7 +96,7 @@ export default function BuyerPage() {
   const [loading, setLoading] = useState(false);
   const [nowSec, setNowSec] = useState<number>(() => Math.floor(Date.now() / 1000));
 
-  // State Modal Preview NFT Warranty
+  // State Modal Preview NFT-Resi / Warranty
   const [nftImage, setNftImage] = useState<string | null>(null);
   const [nftMeta, setNftMeta] = useState<any>(null);
   const [activeNftId, setActiveNftId] = useState<number | null>(null);
@@ -77,7 +120,6 @@ export default function BuyerPage() {
   }, []);
 
   const loadMyOrders = useCallback(async () => {
-    // Wajib terhubung ke dompet terlebih dahulu
     if (!isConnected || !address) {
       setMyOrders([]);
       return;
@@ -85,23 +127,147 @@ export default function BuyerPage() {
 
     setLoading(true);
     try {
-      const res = await fetchOrders();
-      if (!res.success || !Array.isArray(res.data)) {
-        setMyOrders([]);
-        return;
-      }
-
       const normalizedUser = address.toLowerCase();
       const verifiedOrders: EnrichedBuyerOrder[] = [];
+      const seenEscrowIds = new Set<number>();
 
-      for (const order of res.data) {
-        const hasEscrow = order.escrowId !== null && order.escrowId !== undefined;
-        let isOwner = false;
-        let hasWarrantyNft = false;
-        let warrantyExpiry: number | null = null;
-        let onChainState: number | null = null;
+      // Ambil metadata tambahan dari database backend (jika tersedia)
+      let dbOrders: any[] = [];
+      try {
+        const res = await fetchOrders();
+        if (res?.success && Array.isArray(res.data)) {
+          dbOrders = res.data;
+        }
+      } catch {
+        // Tetap lanjutkan pembacaan langsung dari blockchain meskipun API offline
+      }
 
-        // 1. Cek kecocokan dari field database jika tersedia
+      // 1. Pindai langsung seluruh transaksi Escrow dari kontrak SmartEscrow di Sepolia
+      if (publicClient) {
+        try {
+          const nextIdRaw = await publicClient.readContract({
+            address: SMART_ESCROW_ADDRESS,
+            abi: ONCHAIN_ESCROW_READ_ABI,
+            functionName: "nextEscrowId",
+          });
+
+          const totalEscrows = Number(nextIdRaw) - 1;
+
+          for (let id = 1; id <= totalEscrows; id++) {
+            const escrowInfo: any = await publicClient.readContract({
+              address: SMART_ESCROW_ADDRESS,
+              abi: ONCHAIN_ESCROW_READ_ABI,
+              functionName: "orders",
+              args: [BigInt(id)],
+            });
+
+            const onChainBuyer = (
+              escrowInfo?.buyer ??
+              (Array.isArray(escrowInfo) ? escrowInfo[1] : "") ??
+              ""
+            ).toLowerCase();
+
+            const onChainSeller =
+              escrowInfo?.seller ??
+              (Array.isArray(escrowInfo) ? escrowInfo[2] : "");
+
+            const receiptTokenId = Number(
+              escrowInfo?.receiptTokenId ??
+                (Array.isArray(escrowInfo) ? escrowInfo[8] : id)
+            );
+
+            // Cek apakah user adalah Buyer asli atau pemegang NFT-Resi saat ini
+            let holdsReceiptNft = false;
+            if (receiptTokenId > 0) {
+              try {
+                const nftOwner = await publicClient.readContract({
+                  address: ESCROW_NFT_ADDRESS,
+                  abi: ERC721_OWNER_ABI,
+                  functionName: "ownerOf",
+                  args: [BigInt(receiptTokenId)],
+                });
+                if (
+                  typeof nftOwner === "string" &&
+                  nftOwner.toLowerCase() === normalizedUser
+                ) {
+                  holdsReceiptNft = true;
+                }
+              } catch {
+                // Token belum dicetak atau sudah berubah status
+              }
+            }
+
+            if (onChainBuyer === normalizedUser || holdsReceiptNft) {
+              seenEscrowIds.add(id);
+
+              const usdAmountCents = Number(
+                escrowInfo?.usdAmountCents ??
+                  (Array.isArray(escrowInfo) ? escrowInfo[3] : 0)
+              );
+              const warrantyDuration = Number(
+                escrowInfo?.warrantyDuration ??
+                  (Array.isArray(escrowInfo) ? escrowInfo[6] : 0)
+              );
+              const deliveredAt = Number(
+                escrowInfo?.deliveredAt ??
+                  (Array.isArray(escrowInfo) ? escrowInfo[7] : 0)
+              );
+              const courier =
+                escrowInfo?.courier ??
+                (Array.isArray(escrowInfo) ? escrowInfo[9] : "-");
+              const awb =
+                escrowInfo?.awb ??
+                (Array.isArray(escrowInfo) ? escrowInfo[10] : "");
+              const statusCode = Number(
+                escrowInfo?.status ??
+                  (Array.isArray(escrowInfo) ? escrowInfo[12] : 0)
+              );
+
+              // Cocokkan dengan data order di database bila sudah tersinkron
+              const matchedDb = dbOrders.find(
+                (d) => Number(d.escrowId) === id
+              );
+
+              const warrantyExpiry =
+                deliveredAt > 0 && warrantyDuration > 0
+                  ? deliveredAt + warrantyDuration
+                  : null;
+
+              verifiedOrders.push({
+                id: matchedDb?.id || `onchain-${id}`,
+                escrowId: id,
+                receiptTokenId,
+                itemName: matchedDb?.itemName || `Pesanan Escrow #${id}`,
+                usdAmountCents,
+                courier: courier || matchedDb?.courier || "-",
+                awb: awb || matchedDb?.awb || "",
+                status:
+                  ONCHAIN_STATUS_LABELS[statusCode] ||
+                  matchedDb?.status ||
+                  "LOCKED",
+                merchant: matchedDb?.merchant || {
+                  name: onChainSeller
+                    ? `${onChainSeller.slice(0, 6)}...${onChainSeller.slice(-4)}`
+                    : "-",
+                  walletAddress: onChainSeller,
+                },
+                hasReceiptNft: holdsReceiptNft,
+                warrantyDuration,
+                warrantyExpiry,
+                onChainState: statusCode,
+              });
+            }
+          }
+        } catch (chainErr) {
+          console.error("Gagal membaca data on-chain SmartEscrow:", chainErr);
+        }
+      }
+
+      // 2. Sertakan order dari database yang belum memiliki escrowId on-chain (misal masih PENDING)
+      for (const order of dbOrders) {
+        if (order.escrowId !== null && seenEscrowIds.has(Number(order.escrowId))) {
+          continue;
+        }
         const dbBuyer = (
           order.buyerWallet ||
           order.buyerAddress ||
@@ -110,76 +276,26 @@ export default function BuyerPage() {
         ).toLowerCase();
 
         if (dbBuyer && dbBuyer === normalizedUser) {
-          isOwner = true;
-        }
-
-        // 2. Cek kepemilikan NFT Warranty & data struct orders(escrowId) langsung dari Sepolia
-        if (publicClient && hasEscrow) {
-          const escrowBigInt = BigInt(order.escrowId);
-
-          try {
-            const nftOwner = await publicClient.readContract({
-              address: ESCROW_NFT_ADDRESS,
-              abi: ERC721_OWNER_ABI,
-              functionName: "ownerOf",
-              args: [escrowBigInt],
-            });
-
-            if (typeof nftOwner === "string" && nftOwner.toLowerCase() === normalizedUser) {
-              isOwner = true;
-              hasWarrantyNft = true;
-            }
-          } catch {
-            // Token belum di-mint atau sudah di-burn setelah finalisasi
-          }
-
-          try {
-            const escrowInfo: any = await publicClient.readContract({
-              address: SMART_ESCROW_ADDRESS,
-              abi: SMART_ESCROW_ABI,
-              functionName: "orders",
-              args: [escrowBigInt],
-            });
-
-            const onChainBuyer = (
-              escrowInfo?.buyer ||
-              (Array.isArray(escrowInfo) ? escrowInfo[0] : "") ||
-              ""
-            ).toLowerCase();
-
-            if (onChainBuyer && onChainBuyer === normalizedUser) {
-              isOwner = true;
-            }
-
-            // Ambil warrantyExpiry & state dari struct Order bila tersedia
-            const rawExpiry =
-              escrowInfo?.warrantyExpiry ??
-              (Array.isArray(escrowInfo) ? escrowInfo[7] : undefined);
-            if (rawExpiry !== undefined && rawExpiry !== null) {
-              warrantyExpiry = Number(rawExpiry);
-            }
-
-            const rawState =
-              escrowInfo?.state ??
-              (Array.isArray(escrowInfo) ? escrowInfo[8] : undefined);
-            if (rawState !== undefined && rawState !== null) {
-              onChainState = Number(rawState);
-            }
-          } catch {
-            // Lanjutkan dengan data API jika pembacaan struct dilewati
-          }
-        }
-
-        if (isOwner) {
           verifiedOrders.push({
-            ...order,
-            hasWarrantyNft,
-            warrantyExpiry,
-            onChainState,
+            id: order.id,
+            escrowId: order.escrowId ?? null,
+            receiptTokenId: order.escrowId ?? null,
+            itemName: order.itemName,
+            usdAmountCents: Number(order.usdAmountCents || 0),
+            courier: order.courier || "-",
+            awb: order.awb || "",
+            status: order.status || "PENDING",
+            merchant: order.merchant,
+            hasReceiptNft: false,
+            warrantyDuration: 0,
+            warrantyExpiry: null,
+            onChainState: null,
           });
         }
       }
 
+      // Urutkan dari transaksi terbaru
+      verifiedOrders.sort((a, b) => (b.escrowId || 0) - (a.escrowId || 0));
       setMyOrders(verifiedOrders);
     } finally {
       setLoading(false);
@@ -233,15 +349,23 @@ export default function BuyerPage() {
       setNftMeta(decoded);
       setNftImage(decoded.image);
     } catch (err) {
-      console.error("Gagal memuat sertifikat NFT Warranty:", err);
-      alert("Sertifikat NFT Warranty belum tercetak atau sudah tidak aktif di kontrak.");
+      console.error("Gagal memuat sertifikat NFT-Resi:", err);
+      alert("Sertifikat NFT-Resi belum tercetak atau metadata belum tersedia di kontrak.");
       setActiveNftId(null);
     }
   };
 
-  const formatRemainingWarranty = (expirySec: number | null) => {
-    if (!expirySec || expirySec === 0) return "Menunggu Aktivasi";
-    const diff = expirySec - nowSec;
+  const formatRemainingWarranty = (order: EnrichedBuyerOrder) => {
+    if (!order.warrantyExpiry || order.warrantyExpiry === 0) {
+      if (order.warrantyDuration > 0) {
+        const days = Math.floor(order.warrantyDuration / 86400);
+        return days > 0
+          ? `Siap (${days} hari setelah tiba)`
+          : `Siap (${Math.floor(order.warrantyDuration / 60)} menit setelah tiba)`;
+      }
+      return "Proteksi Escrow Aktif";
+    }
+    const diff = order.warrantyExpiry - nowSec;
     if (diff <= 0) return "Masa Garansi Berakhir";
     const hours = Math.floor(diff / 3600);
     const mins = Math.floor((diff % 3600) / 60);
@@ -253,7 +377,7 @@ export default function BuyerPage() {
     return `Aktif (${hours} jam ${mins} menit tersisa)`;
   };
 
-  const nftOwnedCount = myOrders.filter((o) => o.hasWarrantyNft).length;
+  const nftOwnedCount = myOrders.filter((o) => o.hasReceiptNft).length;
 
   return (
     <div className="max-w-6xl mx-auto px-4 sm:px-6 py-10 space-y-8">
@@ -264,17 +388,17 @@ export default function BuyerPage() {
             Workspace Pembeli Terproteksi
           </span>
           <h1 className="font-serif text-3xl font-bold text-[#1C1917] mt-1">
-            Pesanan, NFT Warranty &amp; Klaim Garansi
+            Pesanan, NFT-Resi &amp; Klaim Garansi
           </h1>
           <p className="text-sm text-[#57534E] mt-1">
-            Kepemilikan NFT Warranty dideteksi langsung dari dompet Anda untuk pelacakan paket dan pengajuan klaim.
+            Kepemilikan NFT-Resi dideteksi langsung dari dompet Anda untuk pelacakan paket dan pengajuan klaim.
           </p>
         </div>
 
         <div className="flex items-center gap-3 self-start sm:self-auto">
           {isConnected && address && (
             <span className="px-3.5 py-2 rounded-xl bg-[#E6EFE8] border border-[#3D5A45] text-xs font-mono text-[#243B2B]">
-              NFT Warranty Dimiliki: <strong>{nftOwnedCount}</strong>
+              NFT-Resi Dimiliki: <strong>{nftOwnedCount}</strong>
             </span>
           )}
           <button
@@ -331,7 +455,7 @@ export default function BuyerPage() {
         </div>
       )}
 
-      {/* Modal Sertifikat NFT Warranty */}
+      {/* Modal Sertifikat NFT-Resi */}
       {activeNftId !== null && (
         <div className="fixed inset-0 z-50 bg-[#1C1917]/45 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="retro-card p-6 bg-[#FFFDF9] max-w-md w-full space-y-4">
@@ -341,7 +465,7 @@ export default function BuyerPage() {
                   On-Chain Proof of Purchase
                 </span>
                 <h3 className="font-serif text-lg font-bold text-[#1C1917]">
-                  {nftMeta?.name || `NFT Warranty #${activeNftId}`}
+                  {nftMeta?.name || `NFT-Resi #${activeNftId}`}
                 </h3>
               </div>
               <button
@@ -361,7 +485,7 @@ export default function BuyerPage() {
                 <div className="rounded-xl overflow-hidden border border-[#292524] bg-[#F6F2EA] p-2">
                   <img
                     src={nftImage}
-                    alt={`NFT Warranty #${activeNftId}`}
+                    alt={`NFT-Resi #${activeNftId}`}
                     className="w-full h-auto rounded-lg"
                   />
                 </div>
@@ -373,7 +497,7 @@ export default function BuyerPage() {
               </div>
             ) : (
               <p className="text-xs font-mono text-center py-10 text-[#78716C]">
-                Membaca sertifikat NFT Warranty dari blockchain Sepolia...
+                Membaca sertifikat NFT-Resi dari blockchain Sepolia...
               </p>
             )}
           </div>
@@ -390,7 +514,7 @@ export default function BuyerPage() {
             Dompet Pembeli Belum Terhubung
           </h2>
           <p className="text-sm text-[#57534E] leading-relaxed">
-            Hubungkan dompet Web3 Anda untuk memindai kepemilikan <strong>NFT Warranty</strong>, melacak pengiriman, atau mengajukan klaim garansi atas pembelian Anda.
+            Hubungkan dompet Web3 Anda untuk memindai kepemilikan <strong>NFT-Resi</strong>, melacak pengiriman, atau mengajukan klaim garansi atas pembelian Anda.
           </p>
           <button
             onClick={() => connect({ connector: injected() })}
@@ -401,12 +525,12 @@ export default function BuyerPage() {
         </div>
       ) : loading ? (
         <p className="text-sm font-mono text-[#78716C] text-center py-12">
-          Memindai kepemilikan NFT Warranty &amp; pesanan Anda di Sepolia...
+          Memindai kepemilikan NFT-Resi &amp; pesanan Anda di Sepolia...
         </p>
       ) : myOrders.length === 0 ? (
         <div className="retro-card p-8 text-center space-y-3">
           <p className="text-sm font-medium text-[#1C1917]">
-            Tidak ditemukan NFT Warranty atau pesanan untuk wallet{" "}
+            Tidak ditemukan NFT-Resi atau pesanan untuk wallet{" "}
             <span className="font-mono">
               {address?.slice(0, 6)}...{address?.slice(-4)}
             </span>
@@ -419,26 +543,27 @@ export default function BuyerPage() {
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
           {myOrders.map((o) => {
             const hasEscrow = o.escrowId !== null && o.escrowId !== undefined;
+            const tokenIdToView = o.receiptTokenId ?? o.escrowId ?? 0;
             const isCompleted = o.status === "COMPLETED";
             const isDisputed = o.status === "DISPUTED";
+            const isDelivered = o.onChainState === 3 || o.status === "DELIVERED";
             const isWarrantyExpired =
               o.warrantyExpiry !== null &&
               o.warrantyExpiry > 0 &&
               nowSec > o.warrantyExpiry;
 
-            // Pembeli dapat mengklaim garansi selama belum selesai/dispute dan masa garansi masih berlaku
             const canClaimWarranty =
-              hasEscrow && !isCompleted && !isDisputed && !isWarrantyExpired;
+              hasEscrow && isDelivered && !isCompleted && !isDisputed && !isWarrantyExpired;
 
             return (
               <div key={o.id} className="retro-card p-6 flex flex-col justify-between space-y-5">
                 <div className="space-y-3">
-                  {/* Badge NFT Warranty & Status */}
+                  {/* Badge NFT-Resi & Status */}
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    {o.hasWarrantyNft ? (
+                    {o.hasReceiptNft || tokenIdToView > 0 ? (
                       <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono bg-[#E6EFE8] border border-[#3D5A45] text-[#243B2B] font-semibold">
                         <span className="w-1.5 h-1.5 rounded-full bg-[#3D5A45]" />
-                        NFT Warranty #{o.escrowId}
+                        NFT-Resi #{tokenIdToView}
                       </span>
                     ) : (
                       <span className="text-xs font-mono text-[#78716C]">
@@ -486,7 +611,7 @@ export default function BuyerPage() {
                             ? "Selesai (Dana Cair)"
                             : isDisputed
                             ? "Dalam Proses Klaim"
-                            : formatRemainingWarranty(o.warrantyExpiry)}
+                            : formatRemainingWarranty(o)}
                         </span>
                       </div>
                     )}
@@ -498,7 +623,7 @@ export default function BuyerPage() {
                   <div className="space-y-3 pt-2 border-t border-[#E7E0D4]">
                     <div className="flex flex-wrap gap-2">
                       <button
-                        onClick={() => handlePreviewNft(Number(o.escrowId))}
+                        onClick={() => handlePreviewNft(tokenIdToView)}
                         className="retro-btn-secondary flex-1 py-2 px-3 rounded-xl text-xs font-semibold cursor-pointer"
                       >
                         Lihat Sertifikat NFT
@@ -510,7 +635,8 @@ export default function BuyerPage() {
                           isPending ||
                           isConfirming ||
                           isCompleted ||
-                          isDisputed
+                          isDisputed ||
+                          !isDelivered
                         }
                         onClick={() => handleFinalizeOrder(Number(o.escrowId))}
                         className="retro-btn-primary flex-1 py-2 px-3 rounded-xl text-xs font-semibold disabled:opacity-50 cursor-pointer"
@@ -519,6 +645,8 @@ export default function BuyerPage() {
                           ? "Memproses..."
                           : isCompleted
                           ? "Dana Sudah Cair"
+                          : !isDelivered
+                          ? "Menunggu Paket Tiba"
                           : "Konfirmasi Diterima"}
                       </button>
                     </div>
