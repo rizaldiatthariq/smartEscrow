@@ -18,13 +18,22 @@ import {
   SMART_ESCROW_ADDRESS,
   SMART_ESCROW_ABI,
   ESCROW_NFT_ADDRESS,
-  ESCROW_NFT_ABI,
 } from "@/config/contracts";
 import { fetchOrderById, fetchOrders } from "@/services/gatewayApi";
 import { evaluateSellerBadge, SellerBadgeInfo } from "@/utils/sellerBadge";
 
 const SELLER_BADGE_NFT_ADDRESS = (process.env.NEXT_PUBLIC_SELLER_BADGE_NFT_ADDRESS ||
   ESCROW_NFT_ADDRESS) as `0x${string}`;
+
+const ERC721_BALANCE_ABI = [
+  {
+    name: "balanceOf",
+    type: "function",
+    stateMutability: "view",
+    inputs: [{ name: "owner", type: "address" }],
+    outputs: [{ name: "", type: "uint256" }],
+  },
+] as const;
 
 function CheckoutModalContent() {
   const searchParams = useSearchParams();
@@ -85,7 +94,7 @@ function CheckoutModalContent() {
             try {
               const rawBal = await publicClient.readContract({
                 address: SELLER_BADGE_NFT_ADDRESS,
-                abi: ESCROW_NFT_ABI,
+                abi: ERC721_BALANCE_ABI,
                 functionName: "balanceOf",
                 args: [merchantWallet],
               });
